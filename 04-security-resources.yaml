@@ -1,0 +1,152 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres-ha-netpol
+  namespace: postgres-ha-prod
+spec:
+  podSelector:
+    matchLabels:
+      app: postgres-ha
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Allow from application namespace (UPDATE WITH YOUR APP NAMESPACE)
+    - from:
+      - namespaceSelector:
+          matchLabels:
+            name: YOUR_APP_NAMESPACE  # UPDATE THIS
+      ports:
+      - protocol: TCP
+        port: 5432
+    
+    # Allow from Pgpool in same namespace
+    - from:
+      - podSelector:
+          matchLabels:
+            app: pgpool
+      ports:
+      - protocol: TCP
+        port: 5432
+    
+    # Allow inter-replica communication (primary to replica replication)
+    - from:
+      - podSelector:
+          matchLabels:
+            app: postgres-ha
+      ports:
+      - protocol: TCP
+        port: 5432
+  
+  egress:
+    # Allow DNS lookups
+    - to:
+      - namespaceSelector:
+          matchLabels:
+            name: kube-system
+      ports:
+      - protocol: UDP
+        port: 53
+    
+    # Allow HTTPS for GCS backup access
+    - to:
+      - namespaceSelector: {}
+      ports:
+      - protocol: TCP
+        port: 443
+    
+    # Allow inter-pod communication
+    - to:
+      - podSelector:
+          matchLabels:
+            app: postgres-ha
+      ports:
+      - protocol: TCP
+        port: 5432
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: pgpool-netpol
+  namespace: postgres-ha-prod
+spec:
+  podSelector:
+    matchLabels:
+      app: pgpool
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Allow from application namespace
+    - from:
+      - namespaceSelector:
+          matchLabels:
+            name: YOUR_APP_NAMESPACE  # UPDATE THIS
+      ports:
+      - protocol: TCP
+        port: 5432
+      - protocol: TCP
+        port: 9898
+    
+    # Allow from same namespace for monitoring
+    - from:
+      - podSelector: {}
+      ports:
+      - protocol: TCP
+        port: 5432
+      - protocol: TCP
+        port: 9898
+  
+  egress:
+    # Allow DNS
+    - to:
+      - namespaceSelector:
+          matchLabels:
+            name: kube-system
+      ports:
+      - protocol: UDP
+        port: 53
+    
+    # Allow connection to PostgreSQL pods
+    - to:
+      - podSelector:
+          matchLabels:
+            app: postgres-ha
+      ports:
+      - protocol: TCP
+        port: 5432
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: postgres-ha-primary-pdb
+  namespace: postgres-ha-prod
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: postgres-ha
+      role: primary
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: postgres-ha-replica-pdb
+  namespace: postgres-ha-prod
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: postgres-ha
+      role: replica
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: pgpool-pdb
+  namespace: postgres-ha-prod
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: pgpool

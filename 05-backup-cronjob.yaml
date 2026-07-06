@@ -1,0 +1,227 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: postgres-backup
+  namespace: postgres-ha-prod
+  labels:
+    app: postgres-backup
+spec:
+  schedule: "0 2 * * *"  # 2 AM daily (UTC)
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 7
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 3600  # 1 hour timeout
+      template:
+        metadata:
+          labels:
+            app: postgres-backup
+        spec:
+          serviceAccountName: postgres-ha-ksa
+          restartPolicy: OnFailure
+          securityContext:
+            fsGroup: 999
+            runAsUser: 999
+            runAsNonRoot: true
+          containers:
+          - name: backup
+            # Use custom image with WAL-G installed
+            # Build instructions in deployment guide
+            image: postgres:16.1-alpine
+            command:
+              - /bin/sh
+              - -ec
+              - |
+                echo "=== PostgreSQL Backup Job Started ==="
+                echo "Timestamp: $(date -Iseconds)"
+                echo "Target: postgres-ha-primary-0"
+                echo ""
+                
+                # Wait for primary to be ready
+                echo "Checking primary database availability..."
+                until pg_isready -h $PGHOST -p $PGPORT -U $PGUSER; do
+                  echo "Waiting for PostgreSQL to be ready..."
+                  sleep 5
+                done
+                echo "Primary database is ready"
+                echo ""
+                
+                # Check if WAL-G is available
+                if ! command -v wal-g &> /dev/null; then
+                  echo "ERROR: wal-g not found in PATH"
+                  echo "Please build custom image with WAL-G"
+                  echo "See deployment guide for instructions"
+                  exit 1
+                fi
+                
+                echo "WAL-G version:"
+                wal-g --version
+                echo ""
+                
+                # Perform backup
+                echo "Starting base backup..."
+                echo "GCS bucket: $WALG_GS_PREFIX"
+                
+                # Run backup with error handling
+                if wal-g backup-push $PGDATA; then
+                  echo ""
+                  echo "=== Backup Completed Successfully ==="
+                  
+                  # List recent backups
+                  echo ""
+                  echo "Recent backups:"
+                  wal-g backup-list | tail -5
+                  
+                  # Calculate backup size
+                  echo ""
+                  echo "Backup details:"
+                  gsutil ls -lh $WALG_GS_PREFIX/basebackups/ | tail -3
+                  
+                  echo ""
+                  echo "Backup job finished successfully at $(date -Iseconds)"
+                  exit 0
+                else
+                  echo ""
+                  echo "=== Backup Failed ==="
+                  echo "Check logs above for error details"
+                  echo "Timestamp: $(date -Iseconds)"
+                  exit 1
+                fi
+            env:
+              # PostgreSQL connection settings
+              - name: PGHOST
+                value: postgres-ha-primary-0.postgres-ha-primary.postgres-ha-prod.svc.cluster.local
+              - name: PGPORT
+                value: "5432"
+              - name: PGUSER
+                value: postgres
+              - name: PGDATABASE
+                value: healthcaredb
+              - name: PGDATA
+                value: /var/lib/postgresql/data/pgdata
+              
+              # PostgreSQL password
+              - name: PGPASSWORD
+                valueFrom:
+                  secretKeyRef:
+                    name: postgres-ha-credentials
+                    key: postgres-password
+              
+              # WAL-G configuration
+              - name: WALG_GS_PREFIX
+                value: "gs://YOUR_PROJECT-postgres-ha-backups/basebackups"
+              
+              # Compression settings
+              - name: WALG_COMPRESSION_METHOD
+                value: "lz4"
+              
+              # Upload concurrency
+              - name: WALG_UPLOAD_CONCURRENCY
+                value: "4"
+              
+              # Delta backup configuration (incremental)
+              - name: WALG_DELTA_MAX_STEPS
+                value: "7"  # Keep 7 days of incremental backups
+              
+              # Prevent backup interference
+              - name: WALG_PREVENT_WAL_OVERWRITE
+                value: "true"
+            
+            resources:
+              requests:
+                memory: "1Gi"
+                cpu: "500m"
+              limits:
+                memory: "2Gi"
+                cpu: "1000m"
+            
+            volumeMounts:
+              - name: backup-temp
+                mountPath: /tmp
+          
+          volumes:
+            - name: backup-temp
+              emptyDir:
+                sizeLimit: 5Gi
+---
+# Manual backup job for immediate execution
+# Usage: kubectl create job --from=cronjob/postgres-backup manual-backup-$(date +%s) -n postgres-ha-prod
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: postgres-initial-backup
+  namespace: postgres-ha-prod
+  labels:
+    app: postgres-backup
+    backup-type: initial
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 3600
+  template:
+    metadata:
+      labels:
+        app: postgres-backup
+        backup-type: initial
+    spec:
+      serviceAccountName: postgres-ha-ksa
+      restartPolicy: OnFailure
+      securityContext:
+        fsGroup: 999
+        runAsUser: 999
+        runAsNonRoot: true
+      containers:
+      - name: backup
+        image: postgres:16.1-alpine
+        command:
+          - /bin/sh
+          - -ec
+          - |
+            echo "=== Initial Backup Job ==="
+            echo "This creates the first base backup for the cluster"
+            echo ""
+            
+            # Wait for primary
+            until pg_isready -h $PGHOST -p $PGPORT -U $PGUSER; do
+              echo "Waiting for PostgreSQL..."
+              sleep 5
+            done
+            
+            echo "Starting initial base backup..."
+            
+            if command -v wal-g &> /dev/null; then
+              wal-g backup-push $PGDATA
+              echo "Initial backup complete"
+              wal-g backup-list
+            else
+              echo "WARNING: wal-g not found, skipping backup"
+              echo "Please build custom image with WAL-G and re-run"
+            fi
+        env:
+          - name: PGHOST
+            value: postgres-ha-primary-0.postgres-ha-primary.postgres-ha-prod.svc.cluster.local
+          - name: PGPORT
+            value: "5432"
+          - name: PGUSER
+            value: postgres
+          - name: PGDATABASE
+            value: healthcaredb
+          - name: PGDATA
+            value: /var/lib/postgresql/data/pgdata
+          - name: PGPASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: postgres-ha-credentials
+                key: postgres-password
+          - name: WALG_GS_PREFIX
+            value: "gs://YOUR_PROJECT-postgres-ha-backups/basebackups"
+          - name: WALG_COMPRESSION_METHOD
+            value: "lz4"
+        resources:
+          requests:
+            memory: "1Gi"
+            cpu: "500m"
+          limits:
+            memory: "2Gi"
+            cpu: "1000m"

@@ -1,0 +1,158 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-ha-primary
+  namespace: postgres-ha-prod
+  labels:
+    app: postgres-ha
+    role: primary
+spec:
+  type: ClusterIP
+  clusterIP: None  # Headless service for StatefulSet
+  ports:
+    - port: 5432
+      targetPort: 5432
+      protocol: TCP
+      name: postgres
+  selector:
+    app: postgres-ha
+    role: primary
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres-ha-primary
+  namespace: postgres-ha-prod
+  labels:
+    app: postgres-ha
+    role: primary
+spec:
+  serviceName: postgres-ha-primary
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres-ha
+      role: primary
+  template:
+    metadata:
+      labels:
+        app: postgres-ha
+        role: primary
+    spec:
+      serviceAccountName: postgres-ha-ksa
+      securityContext:
+        fsGroup: 999
+        runAsUser: 999
+        runAsNonRoot: true
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchExpressions:
+                  - key: app
+                    operator: In
+                    values: [postgres-ha]
+              topologyKey: kubernetes.io/hostname
+      containers:
+      - name: postgres
+        image: postgres:16.1-alpine
+        imagePullPolicy: IfNotPresent
+        ports:
+          - containerPort: 5432
+            name: postgres
+        env:
+          - name: POSTGRES_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: postgres-ha-credentials
+                key: postgres-password
+          - name: POSTGRES_USER
+            value: "postgres"
+          - name: POSTGRES_DB
+            value: "healthcaredb"
+          - name: PGDATA
+            value: /var/lib/postgresql/data/pgdata
+          - name: WALG_GS_PREFIX
+            value: "gs://YOUR_PROJECT-postgres-ha-backups/wal"
+        command:
+          - /bin/sh
+          - -c
+          - |
+            # Create replication user if not exists
+            docker-entrypoint.sh postgres &
+            PG_PID=$!
+            
+            # Wait for PostgreSQL to be ready
+            until pg_isready -U postgres; do
+              echo "Waiting for PostgreSQL to start..."
+              sleep 2
+            done
+            
+            # Create replication user
+            psql -U postgres -c "DO \$\$ BEGIN 
+              IF NOT EXISTS (SELECT FROM pg_catalog.pg_user WHERE usename = 'replicator') THEN 
+                CREATE USER replicator WITH REPLICATION ENCRYPTED PASSWORD '${REPLICATION_PASSWORD}'; 
+              END IF; 
+            END \$\$;"
+            
+            # Wait for postgres process
+            wait $PG_PID
+        volumeMounts:
+          - name: data
+            mountPath: /var/lib/postgresql/data
+          - name: config
+            mountPath: /etc/postgresql/postgresql.conf
+            subPath: primary.conf
+          - name: config
+            mountPath: /etc/postgresql/pg_hba.conf
+            subPath: pg_hba.conf
+          - name: tls-certs
+            mountPath: /etc/postgresql/certs
+            readOnly: true
+          - name: scripts
+            mountPath: /docker-entrypoint-initdb.d
+        resources:
+          requests:
+            memory: "4Gi"
+            cpu: "2000m"
+          limits:
+            memory: "8Gi"
+            cpu: "4000m"
+        livenessProbe:
+          exec:
+            command:
+              - /bin/sh
+              - -c
+              - pg_isready -U postgres -d healthcaredb
+          initialDelaySeconds: 60
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+        readinessProbe:
+          exec:
+            command:
+              - /bin/sh
+              - -c
+              - pg_isready -U postgres -d healthcaredb
+          initialDelaySeconds: 10
+          periodSeconds: 5
+          timeoutSeconds: 3
+      volumes:
+        - name: config
+          configMap:
+            name: postgres-ha-config
+        - name: tls-certs
+          secret:
+            secretName: postgres-tls-certs
+            defaultMode: 0600
+        - name: scripts
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: regional-ssd
+        resources:
+          requests:
+            storage: 100Gi

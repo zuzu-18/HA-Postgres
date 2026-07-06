@@ -1,0 +1,184 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-ha-replica
+  namespace: postgres-ha-prod
+  labels:
+    app: postgres-ha
+    role: replica
+spec:
+  type: ClusterIP
+  clusterIP: None
+  ports:
+    - port: 5432
+      targetPort: 5432
+      protocol: TCP
+      name: postgres
+  selector:
+    app: postgres-ha
+    role: replica
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres-ha-replica
+  namespace: postgres-ha-prod
+  labels:
+    app: postgres-ha
+    role: replica
+spec:
+  serviceName: postgres-ha-replica
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres-ha
+      role: replica
+  template:
+    metadata:
+      labels:
+        app: postgres-ha
+        role: replica
+    spec:
+      serviceAccountName: postgres-ha-ksa
+      securityContext:
+        fsGroup: 999
+        runAsUser: 999
+        runAsNonRoot: true
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchExpressions:
+                  - key: app
+                    operator: In
+                    values: [postgres-ha]
+              topologyKey: kubernetes.io/hostname
+      initContainers:
+      - name: init-replica
+        image: postgres:16.1-alpine
+        command:
+          - /bin/sh
+          - -c
+          - |
+            set -ex
+            
+            # Check if data directory already exists and has data
+            if [ -d "$PGDATA" ] && [ -f "$PGDATA/PG_VERSION" ]; then
+              echo "Data directory exists with PG_VERSION file, skipping basebackup"
+              exit 0
+            fi
+            
+            echo "Creating base backup from primary..."
+            echo "Primary host: postgres-ha-primary-0.postgres-ha-primary.postgres-ha-prod.svc.cluster.local"
+            
+            # Wait for primary to be ready
+            until pg_isready -h postgres-ha-primary-0.postgres-ha-primary.postgres-ha-prod.svc.cluster.local -U postgres; do
+              echo "Waiting for primary to be ready..."
+              sleep 5
+            done
+            
+            # Perform base backup with streaming
+            PGPASSWORD=$REPLICATION_PASSWORD pg_basebackup \
+              -h postgres-ha-primary-0.postgres-ha-primary.postgres-ha-prod.svc.cluster.local \
+              -U replicator \
+              -D $PGDATA \
+              -Fp \
+              -Xs \
+              -P \
+              -R \
+              -v
+            
+            echo "Base backup complete"
+            
+            # Verify backup
+            if [ ! -f "$PGDATA/PG_VERSION" ]; then
+              echo "ERROR: Base backup failed - PG_VERSION not found"
+              exit 1
+            fi
+            
+            echo "Backup verified successfully"
+        env:
+          - name: PGDATA
+            value: /var/lib/postgresql/data/pgdata
+          - name: REPLICATION_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: postgres-ha-credentials
+                key: replication-password
+        volumeMounts:
+          - name: data
+            mountPath: /var/lib/postgresql/data
+      containers:
+      - name: postgres
+        image: postgres:16.1-alpine
+        imagePullPolicy: IfNotPresent
+        ports:
+          - containerPort: 5432
+            name: postgres
+        env:
+          - name: POSTGRES_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: postgres-ha-credentials
+                key: postgres-password
+          - name: PGDATA
+            value: /var/lib/postgresql/data/pgdata
+          - name: WALG_GS_PREFIX
+            value: "gs://YOUR_PROJECT-postgres-ha-backups/wal"
+        volumeMounts:
+          - name: data
+            mountPath: /var/lib/postgresql/data
+          - name: config
+            mountPath: /etc/postgresql/postgresql.conf
+            subPath: replica.conf
+          - name: config
+            mountPath: /etc/postgresql/pg_hba.conf
+            subPath: pg_hba.conf
+          - name: tls-certs
+            mountPath: /etc/postgresql/certs
+            readOnly: true
+        resources:
+          requests:
+            memory: "4Gi"
+            cpu: "2000m"
+          limits:
+            memory: "8Gi"
+            cpu: "4000m"
+        livenessProbe:
+          exec:
+            command:
+              - /bin/sh
+              - -c
+              - pg_isready -U postgres
+          initialDelaySeconds: 60
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+        readinessProbe:
+          exec:
+            command:
+              - /bin/sh
+              - -c
+              - |
+                pg_isready -U postgres && \
+                psql -U postgres -t -c "SELECT pg_is_in_recovery();" | grep -q 't'
+          initialDelaySeconds: 30
+          periodSeconds: 5
+          timeoutSeconds: 3
+      volumes:
+        - name: config
+          configMap:
+            name: postgres-ha-config
+        - name: tls-certs
+          secret:
+            secretName: postgres-tls-certs
+            defaultMode: 0600
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: regional-ssd
+        resources:
+          requests:
+            storage: 100Gi

@@ -1,0 +1,236 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pgpool-config
+  namespace: postgres-ha-prod
+data:
+  pgpool.conf: |
+    #------------------------------------------------------------------------------
+    # CONNECTION SETTINGS
+    #------------------------------------------------------------------------------
+    listen_addresses = '*'
+    port = 5432
+    socket_dir = '/var/run/pgpool'
+    pcp_listen_addresses = '*'
+    pcp_port = 9898
+    pcp_socket_dir = '/var/run/pgpool'
+    
+    #------------------------------------------------------------------------------
+    # POOLS
+    #------------------------------------------------------------------------------
+    num_init_children = 32
+    max_pool = 4
+    child_life_time = 300
+    child_max_connections = 0
+    connection_life_time = 0
+    client_idle_limit = 0
+    
+    #------------------------------------------------------------------------------
+    # BACKENDS
+    #------------------------------------------------------------------------------
+    backend_hostname0 = 'postgres-ha-primary-0.postgres-ha-primary.postgres-ha-prod.svc.cluster.local'
+    backend_port0 = 5432
+    backend_weight0 = 1
+    backend_data_directory0 = '/var/lib/postgresql/data/pgdata'
+    backend_flag0 = 'ALWAYS_PRIMARY'
+    backend_application_name0 = 'primary'
+    
+    backend_hostname1 = 'postgres-ha-replica-0.postgres-ha-replica.postgres-ha-prod.svc.cluster.local'
+    backend_port1 = 5432
+    backend_weight1 = 1
+    backend_data_directory1 = '/var/lib/postgresql/data/pgdata'
+    backend_flag1 = 'DISALLOW_TO_FAILOVER'
+    backend_application_name1 = 'replica'
+    
+    #------------------------------------------------------------------------------
+    # LOAD BALANCING MODE
+    #------------------------------------------------------------------------------
+    load_balance_mode = on
+    ignore_leading_white_space = on
+    white_function_list = ''
+    black_function_list = 'nextval,setval,currval,lastval,sequence,pg_advisory_lock,pg_try_advisory_lock'
+    black_query_pattern_list = 'INSERT,UPDATE,DELETE,COPY,CREATE,DROP,ALTER,TRUNCATE,GRANT,REVOKE,LOCK'
+    
+    #------------------------------------------------------------------------------
+    # REPLICATION MODE
+    #------------------------------------------------------------------------------
+    replication_mode = off
+    replicate_select = off
+    insert_lock = off
+    lobj_lock_table = ''
+    
+    #------------------------------------------------------------------------------
+    # STREAMING REPLICATION MODE
+    #------------------------------------------------------------------------------
+    sr_check_period = 10
+    sr_check_user = 'postgres'
+    sr_check_password = ''
+    sr_check_database = 'healthcaredb'
+    delay_threshold = 10000000
+    
+    #------------------------------------------------------------------------------
+    # HEALTH CHECK
+    #------------------------------------------------------------------------------
+    health_check_period = 10
+    health_check_timeout = 20
+    health_check_user = 'postgres'
+    health_check_password = ''
+    health_check_database = 'healthcaredb'
+    health_check_max_retries = 3
+    health_check_retry_delay = 1
+    connect_timeout = 10000
+    
+    #------------------------------------------------------------------------------
+    # FAILOVER AND FAILBACK
+    #------------------------------------------------------------------------------
+    failover_command = ''
+    failback_command = ''
+    failover_on_backend_error = on
+    detach_false_primary = off
+    search_primary_node_timeout = 300
+    
+    #------------------------------------------------------------------------------
+    # WATCHDOG (Disabled - enable when running multiple Pgpool instances)
+    #------------------------------------------------------------------------------
+    use_watchdog = off
+    
+    #------------------------------------------------------------------------------
+    # LOGGING
+    #------------------------------------------------------------------------------
+    log_destination = 'stderr'
+    log_line_prefix = '%t: pid %p: '
+    log_connections = on
+    log_disconnections = on
+    log_hostname = on
+    log_statement = 'all'
+    log_per_node_statement = on
+    log_client_messages = on
+    log_standby_delay = 'always'
+    
+    #------------------------------------------------------------------------------
+    # CONNECTION POOLING
+    #------------------------------------------------------------------------------
+    connection_cache = on
+    reset_query_list = 'ABORT; DISCARD ALL'
+    
+    #------------------------------------------------------------------------------
+    # STATEMENT TIMEOUT
+    #------------------------------------------------------------------------------
+    client_idle_limit_in_recovery = -1
+    
+    #------------------------------------------------------------------------------
+    # MEMORY CACHE
+    #------------------------------------------------------------------------------
+    memory_cache_enabled = off
+    
+  pool_hba.conf: |
+    # TYPE  DATABASE    USER        ADDRESS         METHOD
+    local   all         all                         trust
+    host    all         all         10.0.0.0/8      scram-sha-256
+    host    all         all         127.0.0.1/32    trust
+    host    all         all         ::1/128         trust
+  
+  pool_passwd: |
+    # Format: username:password
+    # Generate with: pg_md5 --md5auth --username=USERNAME PASSWORD
+    # For now, authentication delegated to backend PostgreSQL
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pgpool
+  namespace: postgres-ha-prod
+  labels:
+    app: pgpool
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: pgpool
+  template:
+    metadata:
+      labels:
+        app: pgpool
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchExpressions:
+                    - key: app
+                      operator: In
+                      values: [pgpool]
+                topologyKey: kubernetes.io/hostname
+      containers:
+      - name: pgpool
+        image: pgpool/pgpool:4.5
+        ports:
+          - containerPort: 5432
+            name: pgpool
+            protocol: TCP
+          - containerPort: 9898
+            name: pcp
+            protocol: TCP
+        env:
+          - name: POSTGRES_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: postgres-ha-credentials
+                key: postgres-password
+        volumeMounts:
+          - name: config
+            mountPath: /usr/local/etc/pgpool.conf
+            subPath: pgpool.conf
+          - name: config
+            mountPath: /usr/local/etc/pool_hba.conf
+            subPath: pool_hba.conf
+          - name: config
+            mountPath: /usr/local/etc/pool_passwd
+            subPath: pool_passwd
+        resources:
+          requests:
+            memory: "512Mi"
+            cpu: "500m"
+          limits:
+            memory: "1Gi"
+            cpu: "1000m"
+        livenessProbe:
+          tcpSocket:
+            port: 5432
+          initialDelaySeconds: 30
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+        readinessProbe:
+          tcpSocket:
+            port: 5432
+          initialDelaySeconds: 10
+          periodSeconds: 5
+          timeoutSeconds: 3
+      volumes:
+        - name: config
+          configMap:
+            name: pgpool-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pgpool
+  namespace: postgres-ha-prod
+  labels:
+    app: pgpool
+spec:
+  type: ClusterIP
+  ports:
+    - port: 5432
+      targetPort: 5432
+      protocol: TCP
+      name: pgpool
+    - port: 9898
+      targetPort: 9898
+      protocol: TCP
+      name: pcp
+  selector:
+    app: pgpool
