@@ -1,0 +1,30 @@
+name: Failover test
+
+on:
+  push:
+    paths: ["cloudnativepg/**", "test/**", ".github/workflows/failover-test.yml"]
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  failover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - name: Start a Kubernetes cluster
+        run: kind create cluster --name ha --config test/kind.yaml --wait 120s
+      - name: Install PostgreSQL
+        run: bash test/setup.sh
+      - name: Kill the primary and measure the recovery
+        run: bash test/failover.sh
+      - name: Show details if something failed
+        if: failure()
+        run: |
+          kubectl get cluster,pods,events -A -o wide | tail -80
+          kubectl logs -n cnpg-system deploy/cnpg-controller-manager --tail=60
+          kubectl logs -n app writer --tail=30 || true
