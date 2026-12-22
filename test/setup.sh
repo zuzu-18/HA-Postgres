@@ -23,5 +23,6 @@ kubectl wait -n postgres-ha --for=condition=Ready cluster/pg --timeout=600s
 
 kubectl apply -f cloudnativepg/04-pooler.yaml
 sed 's/YOUR_APP_NAMESPACE/app/' cloudnativepg/05-network-policy.yaml | kubectl apply -f -
+kubectl wait -n postgres-ha --for=create deploy/pg-pooler-rw --timeout=60s
 kubectl rollout status -n postgres-ha deploy/pg-pooler-rw --timeout=180s
 kubectl get pods -n postgres-ha -o wide
