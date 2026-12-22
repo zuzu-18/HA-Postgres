@@ -1,0 +1,36 @@
+# Restores the backups of "pg" into a new, separate cluster. The original is not touched.
+# Set targetTime, or remove recoveryTarget to restore to the latest archived point.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: pg-restore
+  namespace: postgres-ha
+spec:
+  instances: 1
+  imageName: ghcr.io/cloudnative-pg/postgresql:16-standard-trixie
+  bootstrap:
+    recovery:
+      source: pg
+      recoveryTarget:
+        targetTime: "2026-01-01 00:00:00+00"
+  externalClusters:
+    - name: pg
+      plugin:
+        name: barman-cloud.cloudnative-pg.io
+        parameters:
+          barmanObjectName: pg-backups
+          serverName: pg
+  postgresql:
+    parameters:
+      # Must not be lower than on the original cluster.
+      max_connections: "200"
+  storage:
+    storageClass: premium-rwo
+    size: 50Gi
+  walStorage:
+    storageClass: premium-rwo
+    size: 10Gi
+  serviceAccountTemplate:
+    metadata:
+      annotations:
+        iam.gke.io/gcp-service-account: pg-backups@YOUR_PROJECT_ID.iam.gserviceaccount.com

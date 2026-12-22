@@ -1,424 +1,169 @@
-# Healthcare-Grade HA PostgreSQL on GKE
+# Highly available PostgreSQL on GKE
 
-Complete deployment package for migrating from `postgres-prod` to high-availability `postgres-ha-prod` cluster.
+PostgreSQL on Kubernetes with automatic failover, synchronous replication, connection pooling and point-in-time recovery, using the [CloudNativePG](https://cloudnative-pg.io) operator.
 
-## 📦 Package Contents
+> **Status:** every manifest has been checked against the official schemas for the versions below. This exact configuration has not been run on a cluster yet. Run the [failover test](#test-the-failover) and a [restore](#restore-to-a-point-in-time) before relying on it.
 
-```
-├── PostgreSQL-HA-Deployment-Guide.docx   # Comprehensive deployment guide
-├── deploy-postgres-ha.sh                 # Automated deployment script
-├── 01-primary-statefulset.yaml           # Primary PostgreSQL deployment
-├── 02-replica-statefulset.yaml           # Replica PostgreSQL deployment
-├── 03-pgpool-deployment.yaml             # Pgpool-II connection pooler
-├── 04-security-resources.yaml            # NetworkPolicy and PDBs
-├── 05-backup-cronjob.yaml                # Backup CronJob with WAL-G
-└── README.md                             # This file
-```
+## What's here
 
-## 🎯 Architecture Overview
+| Path | What it is |
+|---|---|
+| [`cloudnativepg/`](cloudnativepg/) | The recommended setup, described below |
+| `01-` to `05-*.yaml` | An earlier version built by hand with StatefulSets and Pgpool. Kept for reference; see [its limits](#the-earlier-manual-version) |
+
+## How it works
 
 ```
-                         ┌──────────────────────────┐
-                         │        GKE Cluster       │
-                         │   (Private Nodes Only)   │
-                         └─────────────┬────────────┘
-                                       │
-                                       ▼
-                          ┌──────────────────────┐
-                          │      Pgpool-II       │
-                          │  (Load Balancing)    │
-                          └─────────┬────────────┘
-                                    │
-                    ┌───────────────┴────────────────┐
-                    ▼                                ▼
-        ┌────────────────────┐           ┌────────────────────┐
-        │  Primary Postgres  │◄──────────│  Replica Postgres  │
-        │  (Read/Write)      │  Sync Rep │  (Read-Only)       │
-        └─────────┬──────────┘           └────────────────────┘
-                  │
-                  ▼
-        Regional PD (CMEK) → GCS Backups (CMEK)
+ application
+      |
+      v
+ PgBouncer (pg-pooler-rw, 2 pods)
+      |
+      v
+  primary  ----- synchronous replication ----->  standby 1, standby 2
+      |
+      v
+ Cloud Storage: WAL archive + daily base backup, kept 7 days
 ```
 
-## 🔒 Security Features
+| If this happens | What the setup does |
+|---|---|
+| The primary fails | The operator promotes a standby, and the pooler follows the new primary |
+| A node is lost | At most one instance is affected, because no two share a node |
+| The primary fails right after a commit | At least one standby already has that commit. A standby is promoted only if it is known to hold every confirmed commit |
+| No standby is available | Writes pause rather than risk losing data. Set `dataDurability: preferred` in `02-cluster.yaml` to choose the opposite |
+| Someone deletes data by mistake | Restore into a new cluster, to any moment covered by the backups |
 
-- ✅ **CMEK Encryption**: Customer-managed keys for all data
-- ✅ **TLS/SSL**: Encrypted connections only
-- ✅ **NetworkPolicy**: Restricted pod-to-pod communication
-- ✅ **Workload Identity**: No service account keys
-- ✅ **PodDisruptionBudgets**: High availability during maintenance
-- ✅ **RBAC**: Least-privilege access control
+## Requirements
 
-## ⚡ High Availability Features
+| Component | Version |
+|---|---|
+| CloudNativePG operator | 1.31.0 |
+| Barman Cloud plugin (backups) | 0.16.0 |
+| cert-manager (needed by the plugin) | 1.22.0 |
+| PostgreSQL | 16 |
 
-- ✅ **Synchronous Replication**: Zero data loss
-- ✅ **Automatic Failover**: Via Pgpool-II health checks
-- ✅ **Connection Pooling**: Efficient resource usage
-- ✅ **Load Balancing**: Read queries distributed to replica
-- ✅ **Regional Persistent Disks**: Zone-redundant storage
-- ✅ **Continuous WAL Archiving**: Point-in-time recovery
+You also need a GKE cluster with Workload Identity and at least three nodes, and a Cloud Storage bucket. The disks use GKE's `premium-rwo` storage class. For the network policies to take effect, the cluster must enforce them, for example with Dataplane V2.
 
-## 📋 Prerequisites
+## Install
 
-### Required Tools
-```bash
-kubectl >= 1.25
-gcloud CLI >= 400.0.0
-openssl
-psql (PostgreSQL client)
-```
-
-### GCP Resources
-- GKE cluster with Workload Identity enabled
-- Cloud KMS key ring and key
-- GCS bucket (can be created by script)
-
-### Required Permissions
-- Kubernetes cluster admin
-- GCP project editor or equivalent
-- KMS admin
-- Storage admin
-
-## 🚀 Quick Start
-
-### 1. Configuration
-
-Update the configuration variables at the top of `deploy-postgres-ha.sh`:
+**1. Install the operator, cert-manager and the backup plugin**
 
 ```bash
-export GCP_PROJECT_ID="your-project-id"
-export GKE_CLUSTER="your-cluster-name"
-export GKE_ZONE="us-central1-a"
-export APP_NAMESPACE="your-app-namespace"
-export GCS_BUCKET="your-project-postgres-ha-backups"
+kubectl apply --server-side -f https://github.com/cloudnative-pg/cloudnative-pg/releases/download/v1.31.0/cnpg-1.31.0.yaml
+kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.22.0/cert-manager.yaml
+kubectl rollout status -n cnpg-system deploy/cnpg-controller-manager
+kubectl rollout status -n cert-manager deploy/cert-manager-webhook
+
+kubectl apply -f https://github.com/cloudnative-pg/plugin-barman-cloud/releases/download/v0.16.0/manifest.yaml
+kubectl rollout status -n cnpg-system deploy/barman-cloud
 ```
 
-### 2. Deploy Everything
+**2. Let the database write to the bucket, without a key file**
 
 ```bash
-# Run all phases
-./deploy-postgres-ha.sh all
+export PROJECT_ID=your-project-id
+export BUCKET=your-bucket
+export GSA=pg-backups@$PROJECT_ID.iam.gserviceaccount.com
+
+gcloud iam service-accounts create pg-backups --project "$PROJECT_ID"
+
+for role in roles/storage.objectAdmin roles/storage.legacyBucketReader; do
+  gcloud storage buckets add-iam-policy-binding "gs://$BUCKET" \
+    --member "serviceAccount:$GSA" --role "$role"
+done
+
+# "pg" is the live cluster, "pg-restore" is used for restores
+for ksa in pg pg-restore; do
+  gcloud iam service-accounts add-iam-policy-binding "$GSA" --project "$PROJECT_ID" \
+    --role roles/iam.workloadIdentityUser \
+    --member "serviceAccount:$PROJECT_ID.svc.id.goog[postgres-ha/$ksa]"
+done
 ```
 
-This executes all phases:
-1. ✅ Environment setup (KMS, GCS, Workload Identity, secrets)
-2. ✅ Core PostgreSQL deployment (primary + replica)
-3. ✅ Pgpool-II deployment
-4. ✅ Security hardening (NetworkPolicy, PDBs)
-5. ✅ Backup system setup
-6. ✅ Validation tests
+**3. Fill in the placeholders**
 
-**Estimated Time**: 20-30 minutes
+| Placeholder | Files |
+|---|---|
+| `YOUR_BUCKET` | `01-object-store.yaml` |
+| `YOUR_PROJECT_ID` | `02-cluster.yaml`, `restore/pitr-cluster.yaml` |
+| `YOUR_APP_NAMESPACE` | `05-network-policy.yaml` |
 
-### 3. Manual Deployment (Step-by-Step)
-
-For more control, run phases individually:
+**4. Create the cluster**
 
 ```bash
-# Phase 1: Setup
-./deploy-postgres-ha.sh setup
-
-# Phase 2: Core databases
-./deploy-postgres-ha.sh core
-
-# Phase 3: Connection pooling
-./deploy-postgres-ha.sh pgpool
-
-# Phase 4: Security
-./deploy-postgres-ha.sh security
-
-# Phase 5: Backups
-./deploy-postgres-ha.sh backup
-
-# Phase 6: Validation
-./deploy-postgres-ha.sh test
+kubectl apply -f cloudnativepg/
+kubectl wait -n postgres-ha --for=condition=Ready cluster/pg --timeout=15m
+kubectl get cluster,pods,backups -n postgres-ha
 ```
 
-## 📊 Verification
+`kubectl apply -f` does not go into subfolders, so this does not start a restore.
 
-### Check Cluster Status
+## Connect
+
+The operator creates a user, a password and a connection string in the `pg-app` secret:
 
 ```bash
-# All pods should be Running
-kubectl get pods -n postgres-ha-prod
-
-# Expected output:
-# NAME                      READY   STATUS    RESTARTS   AGE
-# postgres-ha-primary-0     1/1     Running   0          5m
-# postgres-ha-replica-0     1/1     Running   0          4m
-# pgpool-xxxxxxxxx-xxxxx    1/1     Running   0          3m
-# pgpool-xxxxxxxxx-xxxxx    1/1     Running   0          3m
+kubectl get secret pg-app -n postgres-ha -o jsonpath='{.data.password}' | base64 -d
 ```
 
-### Verify Replication
+| Host | Use |
+|---|---|
+| `pg-pooler-rw.postgres-ha:5432` | Applications |
+| `pg-rw.postgres-ha:5432` | Direct to the primary |
+| `pg-ro.postgres-ha:5432` | Direct to the standbys, read-only |
+
+The network policy lets applications reach only the pooler. The connection string in the secret points to `pg-rw`, so change the host to `pg-pooler-rw`.
+
+## Test the failover
+
+Watch the cluster in one terminal:
 
 ```bash
-# Should show 1 row with state=streaming
-kubectl exec -n postgres-ha-prod postgres-ha-primary-0 -- \
-  psql -U postgres -c "SELECT * FROM pg_stat_replication;"
+kubectl get cluster pg -n postgres-ha -w
 ```
 
-### Test Connectivity
+Delete the primary in another:
 
 ```bash
-# Via Pgpool
-kubectl run psql-test --rm -it --restart=Never \
-  --image=postgres:16.1-alpine -n postgres-ha-prod -- \
-  psql -h pgpool.postgres-ha-prod -U postgres -d healthcaredb
+PRIMARY=$(kubectl get cluster pg -n postgres-ha -o jsonpath='{.status.currentPrimary}')
+echo "Deleting $PRIMARY"
+kubectl delete pod "$PRIMARY" -n postgres-ha --grace-period=1
 ```
 
-## 🔄 Data Migration
+A different instance should become the primary, and the deleted one should rejoin as a standby. To measure the interruption, run a small write every second through the pooler while you do this.
 
-### From Existing postgres-prod Cluster
+## Restore to a point in time
 
-#### Step 1: Backup Current Database
+Set `targetTime` in `cloudnativepg/restore/pitr-cluster.yaml`, then:
 
 ```bash
-# Create full dump
-kubectl exec -n postgres-prod postgres-0 -- \
-  pg_dumpall -U postgres --clean > migration_backup.sql
-
-# Verify size
-ls -lh migration_backup.sql
-
-# Upload to GCS for safety
-gsutil cp migration_backup.sql \
-  gs://YOUR_BUCKET/migration/
+kubectl apply -f cloudnativepg/restore/pitr-cluster.yaml
+kubectl wait -n postgres-ha --for=condition=Ready cluster/pg-restore --timeout=30m
 ```
 
-#### Step 2: Restore to HA Cluster
+This creates a separate cluster named `pg-restore` and leaves the original running. Check the data there before moving anything to it.
+
+## Move an existing database in
+
+Stop writes to the old database first, so nothing is missed.
 
 ```bash
-# Copy dump to new primary
-kubectl cp migration_backup.sql \
-  postgres-ha-prod/postgres-ha-primary-0:/tmp/restore.sql
+pg_dump -Fc --no-owner --no-acl -h OLD_HOST -U OLD_USER -d OLD_DB -f app.dump
 
-# Restore (may take time depending on size)
-kubectl exec -n postgres-ha-prod postgres-ha-primary-0 -- \
-  psql -U postgres -f /tmp/restore.sql
-
-# Verify data
-kubectl exec -n postgres-ha-prod postgres-ha-primary-0 -- \
-  psql -U postgres -c "\l+"
+kubectl port-forward -n postgres-ha svc/pg-rw 5433:5432 &
+pg_restore --no-owner --no-acl -h localhost -p 5433 -U app -d app app.dump
 ```
 
-#### Step 3: Update Application
+Compare row counts on both sides before you switch the application. Keep the old database until you are sure.
 
-Old connection string:
-```
-postgresql://postgres:PASSWORD@postgres-0.postgres-prod.svc.cluster.local:5432/db
-```
+## The earlier manual version
 
-New connection string (via Pgpool):
-```
-postgresql://postgres:PASSWORD@pgpool.postgres-ha-prod.svc.cluster.local:5432/db
-```
+The numbered files in the root folder run one primary, one read replica and Pgpool-II, which shares reads between them. They are not a full high-availability setup:
 
-Update ConfigMap or Secret:
-```bash
-kubectl edit configmap app-config -n your-app-namespace
-```
+- **No automatic failover.** Pgpool's `failover_command` is empty, so nothing promotes the replica.
+- **Synchronous replication is not set up.** Nothing in these files turns it on, so the latest commits could be lost if the primary fails.
+- **It will not start as it is.** The files expect a `postgres-ha-config` ConfigMap, credentials, TLS certificates and a service account that are not in this repository.
+- **Backups need a custom image.** The backup job calls WAL-G, which the stock PostgreSQL image does not include.
 
-#### Step 4: Gradual Migration
-
-1. Deploy new app version with new connection string
-2. Route 10% traffic to new version
-3. Monitor for errors and performance
-4. Gradually increase: 25% → 50% → 100%
-5. Keep old cluster for 48 hours as fallback
-
-## 🔧 Operational Tasks
-
-### Daily Checks
-
-```bash
-# Pod health
-kubectl get pods -n postgres-ha-prod
-
-# Replication lag
-kubectl exec -n postgres-ha-prod postgres-ha-primary-0 -- \
-  psql -U postgres -c "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn) as lag_bytes FROM pg_stat_replication;"
-
-# Connection count
-kubectl exec -n postgres-ha-prod postgres-ha-primary-0 -- \
-  psql -U postgres -c "SELECT count(*) FROM pg_stat_activity;"
-```
-
-### Backup Verification
-
-```bash
-# List recent backups
-gsutil ls -lh gs://YOUR_BUCKET/basebackups/ | tail -5
-
-# Trigger manual backup
-kubectl create job --from=cronjob/postgres-backup \
-  manual-backup-$(date +%s) -n postgres-ha-prod
-```
-
-### Scaling Operations
-
-```bash
-# Scale Pgpool replicas
-kubectl scale deployment pgpool \
-  -n postgres-ha-prod --replicas=3
-
-# Increase PVC size (requires StatefulSet recreation)
-kubectl patch pvc data-postgres-ha-primary-0 \
-  -n postgres-ha-prod \
-  -p '{"spec":{"resources":{"requests":{"storage":"200Gi"}}}}'
-```
-
-## 🚨 Troubleshooting
-
-### Replica Not Replicating
-
-```bash
-# Check replica logs
-kubectl logs -n postgres-ha-prod postgres-ha-replica-0 --tail=100
-
-# Verify replication user exists
-kubectl exec -n postgres-ha-prod postgres-ha-primary-0 -- \
-  psql -U postgres -c "SELECT usename FROM pg_user WHERE usename='replicator';"
-
-# Check pg_hba.conf allows replication
-kubectl exec -n postgres-ha-prod postgres-ha-primary-0 -- \
-  cat /etc/postgresql/pg_hba.conf | grep replication
-```
-
-### High Replication Lag
-
-```bash
-# Check lag in bytes
-kubectl exec -n postgres-ha-prod postgres-ha-primary-0 -- \
-  psql -U postgres -c \
-  "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn)/1024/1024 as lag_mb FROM pg_stat_replication;"
-
-# Common causes:
-# - Network bandwidth
-# - Replica disk I/O
-# - Long-running queries on replica
-```
-
-### WAL Archive Failures
-
-```bash
-# Check primary logs for archive errors
-kubectl logs -n postgres-ha-prod postgres-ha-primary-0 | grep -i archive
-
-# Verify GCS access
-kubectl exec -n postgres-ha-prod postgres-ha-primary-0 -- \
-  gsutil ls gs://YOUR_BUCKET/
-```
-
-### Connection Exhaustion
-
-```bash
-# Current connections vs max
-kubectl exec -n postgres-ha-prod postgres-ha-primary-0 -- \
-  psql -U postgres -c \
-  "SELECT count(*), (SELECT setting FROM pg_settings WHERE name='max_connections') as max FROM pg_stat_activity;"
-
-# If near limit, check Pgpool is pooling properly
-kubectl logs -n postgres-ha-prod -l app=pgpool
-```
-
-## 📈 Monitoring Metrics
-
-| Metric | Critical Threshold | Action |
-|--------|-------------------|--------|
-| Replication Lag | > 10 seconds | Check network/disk I/O |
-| Connection Count | > 180 (90% of max) | Review pooling config |
-| Disk Usage | > 80% | Increase PVC size |
-| CPU Usage | > 80% | Increase resource limits |
-| WAL Archive Delay | > 5 minutes | Check GCS connectivity |
-| Backup Success | < 100% | Review CronJob logs |
-
-## 🔙 Rollback Procedure
-
-### Immediate Rollback (Within First Hour)
-
-```bash
-# 1. Revert application connection string
-kubectl patch configmap app-config -n your-app-namespace \
-  -p '{"data":{"POSTGRES_HOST":"postgres-0.postgres-prod.svc.cluster.local"}}'
-
-# 2. Rolling restart
-kubectl rollout restart deployment your-app -n your-app-namespace
-
-# 3. Verify connections
-kubectl logs -n your-app-namespace deployment/your-app | grep postgres
-```
-
-### Full Rollback with Data
-
-If data corruption detected:
-1. Stop writes to new cluster: `kubectl scale deployment pgpool -n postgres-ha-prod --replicas=0`
-2. Restore old cluster from last good backup
-3. Resume operations on postgres-prod
-4. Investigate root cause
-
-## 📚 Additional Resources
-
-- **Deployment Guide**: Complete 50+ page guide in `PostgreSQL-HA-Deployment-Guide.docx`
-- **Appendices**: Troubleshooting, security checklist, timeline
-- **YAML Manifests**: All 5 deployment files ready to use
-
-## ⚠️ Important Notes
-
-### WAL-G Custom Image
-
-The provided deployment uses standard PostgreSQL Alpine image. For full backup functionality with WAL-G:
-
-1. Build custom image:
-```dockerfile
-FROM postgres:16.1-alpine
-RUN apk add --no-cache curl tar && \
-    curl -L https://github.com/wal-g/wal-g/releases/download/v3.0.0/wal-g-pg-ubuntu-20.04-amd64.tar.gz \
-    | tar -xz -C /usr/local/bin && \
-    chmod +x /usr/local/bin/wal-g
-```
-
-2. Build and push:
-```bash
-docker build -t gcr.io/YOUR_PROJECT/postgres-walg:16.1 .
-docker push gcr.io/YOUR_PROJECT/postgres-walg:16.1
-```
-
-3. Update image references in YAML files
-
-### Network Policy
-
-Update `APP_NAMESPACE` in `04-security-resources.yaml` with your actual application namespace before deploying.
-
-### Storage Class
-
-Manifests use `regional-ssd` StorageClass. If using different storage:
-- Update `storageClassName` in both StatefulSet manifests
-- Ensure CMEK encryption is enabled on your StorageClass
-
-## 🤝 Support
-
-For issues during deployment:
-1. Check pod logs: `kubectl logs -n postgres-ha-prod <pod-name>`
-2. Review events: `kubectl get events -n postgres-ha-prod --sort-by='.lastTimestamp'`
-3. Consult deployment guide troubleshooting section
-4. Contact your DevOps team
-
-## 📝 License
-
-Deployment manifests and scripts are provided as-is for your organization's use.
-
----
-
-**Current State of postgres-prod:**
-```
-NAME                                 READY   STATUS      RESTARTS   AGE
-postgres-0                           1/1     Running     0          34d
-postgres-backup-all-29514540-hrxx5   0/1     Completed   0          152m
-postgres-backup-all-29514600-fs9wz   0/1     Completed   0          92m
-postgres-backup-all-29514660-4wm7d   0/1     Completed   0          32m
-```
-
-**Target: postgres-ha-prod with Primary + Replica + Pgpool for zero-downtime operations**
-
-Good luck with your migration! 🚀
+These gaps are the reason for the CloudNativePG version.

@@ -1,0 +1,68 @@
+# One primary and two standbys. The operator promotes a standby if the primary fails.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: pg
+  namespace: postgres-ha
+spec:
+  instances: 3
+  imageName: ghcr.io/cloudnative-pg/postgresql:16-standard-trixie
+
+  bootstrap:
+    initdb:
+      database: app
+      owner: app
+
+  postgresql:
+    # A commit returns only after at least one standby also has it.
+    # With "required", writes pause if no standby is available.
+    # Use "preferred" to keep accepting writes at the risk of losing some.
+    synchronous:
+      method: any
+      number: 1
+      dataDurability: required
+      # Promote a standby only if it is known to hold every confirmed commit.
+      failoverQuorum: true
+    parameters:
+      max_connections: "200"
+      shared_buffers: 1GB
+
+  # Never put two instances on the same node, and spread them over zones if possible.
+  affinity:
+    enablePodAntiAffinity: true
+    podAntiAffinityType: required
+    topologyKey: kubernetes.io/hostname
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: topology.kubernetes.io/zone
+      whenUnsatisfiable: ScheduleAnyway
+      labelSelector:
+        matchLabels:
+          cnpg.io/cluster: pg
+          cnpg.io/podRole: instance
+
+  resources:
+    requests:
+      cpu: "1"
+      memory: 4Gi
+    limits:
+      memory: 4Gi
+
+  storage:
+    storageClass: premium-rwo
+    size: 50Gi
+  walStorage:
+    storageClass: premium-rwo
+    size: 10Gi
+
+  # Continuous WAL archiving, which point-in-time recovery needs.
+  plugins:
+    - name: barman-cloud.cloudnative-pg.io
+      isWALArchiver: true
+      parameters:
+        barmanObjectName: pg-backups
+
+  serviceAccountTemplate:
+    metadata:
+      annotations:
+        iam.gke.io/gcp-service-account: pg-backups@YOUR_PROJECT_ID.iam.gserviceaccount.com

@@ -1,0 +1,17 @@
+# Where base backups and WAL files are stored.
+# Replace YOUR_BUCKET. Access uses GKE Workload Identity, so there is no key file.
+apiVersion: barmancloud.cnpg.io/v1
+kind: ObjectStore
+metadata:
+  name: pg-backups
+  namespace: postgres-ha
+spec:
+  retentionPolicy: "7d"
+  configuration:
+    destinationPath: gs://YOUR_BUCKET/postgres-ha
+    googleCredentials:
+      gkeEnvironment: true
+    wal:
+      compression: gzip
+    data:
+      compression: gzip
