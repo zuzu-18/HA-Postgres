@@ -2,13 +2,28 @@
 
 PostgreSQL on Kubernetes with automatic failover, synchronous replication, connection pooling and point-in-time recovery, using the [CloudNativePG](https://cloudnative-pg.io) operator.
 
-> **Status:** every manifest has been checked against the official schemas for the versions below. This exact configuration has not been run on a cluster yet. Run the [failover test](#test-the-failover) and a [restore](#restore-to-a-point-in-time) before relying on it.
+[![Failover test](https://github.com/zuzu-18/HA-Postgres/actions/workflows/failover-test.yml/badge.svg?branch=main)](https://github.com/zuzu-18/HA-Postgres/actions/workflows/failover-test.yml)
+
+## Tested by killing the primary
+
+GitHub Actions starts a four-node Kubernetes cluster, installs these manifests, writes to the database without stopping, and then kills the primary. Result on 23 December 2026:
+
+| Check | Result |
+|---|---|
+| Longest gap between confirmed writes | 5.1 seconds |
+| Confirmed writes lost | 0 of 158 |
+| Instances ready at the end | 3 of 3 |
+
+The test runs every week and after each change. The latest numbers are in the summary of the [latest run](https://github.com/zuzu-18/HA-Postgres/actions/workflows/failover-test.yml).
+
+**Not covered by the test:** Cloud Storage backups, point-in-time restore, and GKE itself. The test uses smaller resources and local disks. Do a [restore](#restore-to-a-point-in-time) on your own cluster before relying on it.
 
 ## What's here
 
 | Path | What it is |
 |---|---|
 | [`cloudnativepg/`](cloudnativepg/) | The recommended setup, described below |
+| [`test/`](test/) | The failover test |
 | `01-` to `05-*.yaml` | An earlier version built by hand with StatefulSets and Pgpool. Kept for reference; see [its limits](#the-earlier-manual-version) |
 
 ## How it works
